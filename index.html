@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>The Stacks</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0605;overflow:hidden}
+#unity-canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block;outline:none}
+#cover{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;background:radial-gradient(circle at 50% 58%,#552a1b 0,#27120e 28%,#0d0605 65%);color:#f7c26a;font-family:Georgia,serif;transition:opacity 1.2s;text-align:center}
+#cover h1{font-weight:normal;font-size:46px;margin:0;letter-spacing:.04em}
+#cover p{margin:0;color:#d9a065;font-size:18px;max-width:34em;padding:0 20px}
+#bar{width:280px;height:6px;border-radius:3px;background:#3a1c13}#fill{height:100%;width:0;border-radius:3px;background:#f4ad4a}
+</style>
+<script>
+(()=>{const P={"Web.data":{"n":3,"packed":241205126,"size":265328232},"Web.wasm":{"n":1,"packed":9090827,"size":28160614}},real=window.fetch.bind(window);
+window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('?')[0].split('/').pop(),p=P[name];if(!p)return real(u,o);
+ const base=url.split('?')[0],body=new ReadableStream({async start(c){try{for(let i=0;i<p.n;i++){const r=await real(base+'.gz'+i);if(!r.ok)throw new Error(r.status+' '+name);const d=r.body.getReader();for(;;){const{done,value}=await d.read();if(done)break;c.enqueue(value)}}c.close()}catch(e){c.error(e)}}});
+ return new Response(body.pipeThrough(new DecompressionStream('gzip')),{status:200,headers:{'Content-Type':name.endsWith('.wasm')?'application/wasm':'application/octet-stream','Content-Length':String(p.size)}})}})();
+</script>
+</head><body>
+<canvas id="unity-canvas" tabindex="-1"></canvas>
+<div id="cover"><h1>The Stacks</h1><div id="bar"><div id="fill"></div></div><p id="say">Lighting the lamps&hellip;</p></div>
+<script>
+// A browser may refuse to catch the mouse (before a click, or just after Esc). That must not stop the game.
+const lock=Element.prototype.requestPointerLock;
+Element.prototype.requestPointerLock=function(...a){try{const p=lock.apply(this,a);return p&&p.catch?p.catch(()=>{}):p}catch(e){}};
+const cover=document.getElementById('cover'),say=document.getElementById('say'),canvas=document.getElementById('unity-canvas');
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+const s=document.createElement('script');s.src='Build/Web.loader.js';
+s.onload=()=>createUnityInstance(canvas,{dataUrl:'Build/Web.data',frameworkUrl:'Build/Web.framework.js',codeUrl:'Build/Web.wasm',streamingAssetsUrl:'StreamingAssets',companyName:'Tiny Hat Games',productName:'The Stacks',productVersion:'1.0',showBanner:(m,t)=>console[t==='error'?'error':'warn'](m)},
+ p=>{document.getElementById('fill').style.width=p*100+'%'}).then(u=>{window.game=u;say.textContent='Click anywhere to come in.';document.getElementById('bar').style.visibility='hidden';window.ready=true;
+ cover.addEventListener('click',()=>{cover.style.opacity=0;cover.style.pointerEvents='none';canvas.focus();canvas.requestPointerLock()},{once:true})}).catch(e=>{say.textContent='The door is stuck: '+e+'. Try Chrome or Edge, or reload the page.'});
+s.onerror=()=>say.textContent='The game files could not be loaded. Try reloading the page.';
+document.body.appendChild(s);
+</script></body></html>
