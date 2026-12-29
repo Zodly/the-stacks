@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<!--
+CUSTOM WEB SHELL: the stock Godot 4.7 full-size shell plus CRASH WATCH (docs/CRASH_WATCH.md). Ported from
+made_to_order's web/shell.html in Step 3 (the made_to_order playtest lessons), with its own storage keys
+(p8_crash_live_v1, p8_crash_report_v1: every itch game shares the html-classic.itch.zone origin, so a key another
+game uses would mix their reports) and its own bridge name (window.P8Crash; scripts/crash_watch.gd talks to it).
+Both Web presets must point at this file:
+
+    html/custom_html_shell="res://web/shell.html"
+
+THE PRESET TRAP: an export whose preset lost that line ships without everything below and still boots green.
+tools/check_web_build.py refuses a build whose index.html lacks the CRASH WATCH marker.
+
+CRASH WATCH exists because itch.io hosts static files and can never see a crash: the only witness is the player's
+tab. The script below is installed BEFORE the engine loads (that ordering is the whole trick: Godot binds
+console.error at startup, so a later hook would miss engine errors) and it:
+
+  1. wraps console.error / console.warn: Godot routes push_error, script errors ("SCRIPT ERROR: ...") and engine
+     errors through these, so a GDScript failure lands here verbatim;
+  2. catches window.onerror and unhandledrejection (JS and loader failures), with the column and the top of the stack;
+  3. runs a requestAnimationFrame watchdog: a visible-tab stall over 10 s that recovers is recorded as a hang, and a
+     session that never marks a clean exit (pagehide, or the tab going hidden: phones discard background tabs
+     without a pagehide) leaves its last breadcrumbs behind as evidence;
+  4. keeps a breadcrumb ring the game feeds through window.P8Crash.crumb(...) (CrashWatch: screen changes, moves), so
+     a report says WHERE the voyage was, not just what broke;
+  5. persists all of it in localStorage and, when the previous session left trouble behind, hands the report to the
+     game (P8Crash.reportText()), which shows a COPY REPORT banner;
+  6. counts every GL object the tab creates (the GL id census). Emscripten never reuses GL ids and keeps them in a
+     dense array, so a tab dies with "RangeError: Invalid array length" when that table reaches V8's 2^27 cap: the
+     "fuse". The census records ids burned per breadcrumb, so a report says WHICH SCREEN spent them;
+  7. owns the COPY (P8Crash.copyReport()): itch's cross-origin iframe refuses the async clipboard the engine's
+     clipboard_set uses, so the copy goes through execCommand, with an on-screen report as the floor; the same floor
+     shows a voyage code (P8Crash.showCode(), UI.share_code) when the page's own copy was refused, as a real DOM box
+     with a real COPY button, never a Godot text field (whose copy is the refused clipboard_set again);
+  8. puts the AUDIO to sleep with the tab: a hidden tab stops the engine's frame loop but not its Web Audio graph,
+     so on a phone the music followed the player into the next app. The AudioContext constructor is wrapped to keep
+     a handle, suspended when hidden, resumed when visible (and on the next touch, for iOS);
+  9. keeps the phone's own gestures off the canvas: no pull-to-refresh on a board drag near the top edge, no
+     long-press callout, no tap highlight, no pinch zoom (on #canvas, never on body: see the CSS).
+
+Everything is wrapped in try/catch: a browser with storage blocked plays the game exactly as before; it just files
+no reports.
+-->
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<title>Pirates, Penguins, and Pieces of Eight</title>
+		<style>
+html, body, #canvas {
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+body {
+	color: white;
+	background-color: black;
+	overflow: hidden;
+	touch-action: none;
+}
+
+/* A PHONE'S OWN GESTURES (made_to_order's mobile playtest, 2026-09-20). A board drag that
+   starts near the top edge must not pull the page down to refresh it, and a
+   finger resting on a tile must not raise iOS's copy/lookup callout or paint
+   a tap highlight. These sit on the CANVAS, never on body: -webkit-user-select
+   on an ancestor stops iOS typing into inputs, and naming a captain (CAPTAINS)
+   is exactly such an input. */
+html, body {
+	overscroll-behavior: none;
+}
+
+#canvas {
+	display: block;
+	touch-action: none;
+	-webkit-user-select: none;
+	user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
+}
+
+#canvas:focus {
+	outline: none;
+}
+
+#status, #status-splash, #status-progress {
+	position: absolute;
+	left: 0;
+	right: 0;
+}
+
+#status, #status-splash {
+	top: 0;
+	bottom: 0;
+}
+
+#status {
+	background-color: #242424;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	align-items: center;
+	visibility: hidden;
+}
+
+#status-splash {
+	max-height: 100%;
+	max-width: 100%;
+	margin: auto;
+}
+
+#status-splash.show-image--false {
+	display: none;
+}
+
+#status-splash.fullsize--true {
+	height: 100%;
+	width: 100%;
+	object-fit: contain;
+}
+
+#status-splash.use-filter--false {
+	image-rendering: pixelated;
+}
+
+#status-progress, #status-notice {
+	display: none;
+}
+
+#status-progress {
+	bottom: 10%;
+	width: 50%;
+	margin: 0 auto;
+}
+
+#status-notice {
+	background-color: #5b3943;
+	border-radius: 0.5rem;
+	border: 1px solid #9b3943;
+	color: #e0e0e0;
+	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
+	line-height: 1.3;
+	margin: 0 2rem;
+	overflow: hidden;
+	padding: 1rem;
+	text-align: center;
+	z-index: 1;
+}
+		</style>
+		<script>
+// ---------------------------------------------------------------------------
+// CRASH WATCH (see the comment block at the top of this file)
+// ---------------------------------------------------------------------------
+(function () {
+	'use strict';
+	var LIVE_PREFIX = 'p8_crash_live_v2:' + encodeURIComponent(location.pathname) + ':';
+	var KEY_LIVE = '';
+	var TAB_KEY = LIVE_PREFIX + 'tab';
+	var storageReady = false;
+	var tabOnly = false;
+	var KEY_REPORT = 'p8_crash_report_v1'; // the kept report from a bad session
+	var MAX_LINES = 100;                    // per ring (errors / crumbs)
+	var HANG_MS = 10000;                    // main-thread stall that counts as a hang
+	var SAVE_EVERY_MS = 2000;               // throttle for heartbeat-only saves
+	// GL ID CENSUS. 2^27 is V8's FixedArray::kMaxLength — the length at which a
+	// dense JS array (emscripten's GL id table) throws "Invalid array length".
+	var GL_LIMIT = 134217728;
+	var GL_WARN_AT = GL_LIMIT * 0.25;       // noted in warnings: we are spending fast
+	var GL_DANGER_AT = GL_LIMIT * 0.60;     // an ERROR, so the next boot shows the banner
+
+	function now() { return new Date().toISOString(); }
+	function stamp() { return new Date().toISOString().slice(11, 19); }
+
+	var state = {
+		booted: now(),
+		page: location.pathname,
+		clean: false,       // set on pagehide or a hidden tab — a session that never sets it ended badly
+		crumbs: [],         // game-side breadcrumbs, oldest first
+		errors: [],         // console.error / onerror / rejections, oldest first
+		warns: [],          // console.warn (push_warning) — context, kept smaller
+		hang: null,         // { at, stalledMs } if the watchdog saw a recovered stall
+		lastBeat: now(),    // last time the main thread was seen alive
+		gl: null,           // GL id census (see GL_LIMIT) — null where WebGL is absent
+	};
+
+	function retain(prev) {
+		if (!prev || !((prev.errors && prev.errors.length) || prev.hang
+				|| (!prev.clean && prev.crumbs && prev.crumbs.length))) { return; }
+		try {
+			var kept = JSON.parse(localStorage.getItem(KEY_REPORT) || 'null');
+			if (kept && kept.lastBeat > prev.lastBeat) { return; }
+			localStorage.setItem(KEY_REPORT, JSON.stringify({
+				kept: now(), page: prev.page || '(older build)', booted: prev.booted || '?',
+				clean: !!prev.clean, hang: prev.hang || null, lastBeat: prev.lastBeat || '?',
+				errors: prev.errors || [], warns: prev.warns || [], crumbs: prev.crumbs || [], gl: prev.gl || null,
+			}));
+		} catch (e) { /* storage blocked */ }
+	}
+	function save() {
+		if (!storageReady) { return; }
+		try { (tabOnly ? sessionStorage : localStorage).setItem(KEY_LIVE, JSON.stringify(state)); }
+		catch (e) { /* storage blocked */ }
+		// Keep explicit errors immediately, even if the tab is later closed after a hard crash.
+		if (state.errors.length || state.hang) { retain(state); }
+	}
+	function push(arr, text, cap) {
+		arr.push(stamp() + ' ' + String(text).slice(0, 900));
+		if (arr.length > cap) { arr.splice(0, arr.length - cap); }
+	}
+
+	// A live tab holds its own browser lock. Only an unlocked record can be
+	// an abandoned session; another open tab must never be called a crash.
+	function freshId() {
+		return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+	}
+	function recover(key) {
+		try {
+			retain(JSON.parse(localStorage.getItem(key) || 'null'));
+			localStorage.removeItem(key);
+		} catch (e) { /* unreadable */ }
+	}
+	function tabFallback() {
+		tabOnly = true;
+		KEY_LIVE = LIVE_PREFIX + 'session';
+		try {
+			var navigation = performance.getEntriesByType('navigation')[0];
+			// Duplicated tabs inherit sessionStorage: only a reload/back navigation
+			// establishes that this is the same interrupted page.
+			if (navigation && (navigation.type === 'reload' || navigation.type === 'back_forward')) {
+				retain(JSON.parse(sessionStorage.getItem(KEY_LIVE) || 'null'));
+			}
+		} catch (e) { /* storage blocked */ }
+		storageReady = true;
+		save();
+	}
+	function ownSession(id) {
+		var key = LIVE_PREFIX + id;
+		return navigator.locks.request(key, { ifAvailable: true }, function (lock) {
+			if (!lock) { return ownSession(freshId()); } // duplicated tab: choose a new owner
+			KEY_LIVE = key;
+			try { sessionStorage.setItem(TAB_KEY, id); } catch (e) { /* storage blocked */ }
+			recover(key);
+			storageReady = true;
+			save();
+			var oldKeys = [];
+			try {
+				for (var i = 0; i < localStorage.length; i++) {
+					var oldKey = localStorage.key(i);
+					if (oldKey && oldKey.indexOf(LIVE_PREFIX) === 0 && oldKey !== key) { oldKeys.push(oldKey); }
+				}
+			} catch (e) { /* storage blocked */ }
+			oldKeys.forEach(function (oldKey) {
+				navigator.locks.request(oldKey, { ifAvailable: true }, function (oldLock) {
+					if (oldLock) { recover(oldKey); }
+				}).catch(function () { /* leave evidence intact */ });
+			});
+			return new Promise(function () {}); // the browser releases ownership when the page exits
+		});
+	}
+	if (navigator.locks && navigator.locks.request) {
+		var tabId = '';
+		try { tabId = sessionStorage.getItem(TAB_KEY) || ''; } catch (e) { /* storage blocked */ }
+		ownSession(tabId || freshId()).catch(tabFallback);
+	} else {
+		tabFallback();
+	}
+
+	// --- 1. console hooks (installed BEFORE index.js so the engine binds
+	//        the wrapped functions) ----------------------------------------
+	var realError = console.error.bind(console);
+	var realWarn = console.warn.bind(console);
+	function fmt(args) {
+		return Array.prototype.map.call(args, function (a) {
+			if (a instanceof Error && a.stack) { return String(a.stack); }
+			if (typeof a === 'object') { try { return JSON.stringify(a); } catch (e) { return String(a); } }
+			return String(a);
+		}).join(' ');
+	}
+	console.error = function () {
+		try { push(state.errors, fmt(arguments), MAX_LINES); save(); } catch (e) {}
+		realError.apply(null, arguments);
+	};
+	console.warn = function () {
+		try { push(state.warns, fmt(arguments), 30); save(); } catch (e) {}
+		realWarn.apply(null, arguments);
+	};
+
+	// --- 1b. the GL id census (made_to_order, 2026-09-03) ---------------------------------
+	// WHY THIS EXISTS. Emscripten hands every GL object a fresh id from one
+	// ever-increasing counter and NEVER reuses one (glDelete* only nulls the
+	// slot), and it keeps those objects in a DENSE array indexed by that id.
+	// So the array's length tracks every GL object the tab has ever made, and
+	// at 134,217,728 entries the next store throws "RangeError: Invalid array
+	// length" out of glGen* — which escapes through emscripten's
+	// callUserCallback into handleException/quit_, sets ABORT, and kills the
+	// engine's main loop FOREVER. The canvas freezes, input dies, the page
+	// stays alive. That is the itch freeze, and it is a FUSE: its length is
+	// just 134M divided by how many GL ids we burn per second.
+	//
+	// Under gl_compatibility every canvas POLYGON command (draw_circle,
+	// draw_arc, draw_colored_polygon, draw_polyline, thick draw_line) mints a
+	// new VAO plus buffers on EVERY redraw of its item; draw_texture_rect and
+	// draw_rect are batched quads and cost nothing. Counting the creations at
+	// the context tells us the burn rate, and sampling it per breadcrumb tells
+	// us WHICH SCREEN is burning it — which is the whole point.
+	//
+	// Cost: one wrapper call per GL object created. Nothing here saves to
+	// storage; the totals ride along on the heartbeat's existing throttle.
+	var gl = {
+		ids: 0,          // total GL objects created this session
+		by: {},          // short type name -> count
+		rate: 0,         // ids/sec over the last sample window
+		peak: 0,         // worst ids/sec seen
+		pct: 0,          // percent of GL_LIMIT spent
+		warned: 0,       // highest threshold already reported (0 / 1 / 2)
+		wrapped: 0,      // how many context methods the wrap actually attached to
+	};
+	var glCrumbMark = 0;  // ids at the previous breadcrumb
+	(function installCensus() {
+		try {
+			// Every emscripten GL table draws from the same counter, so count
+			// them all — a texture costs the vertex arrays their headroom.
+			var NAMES = {
+				createVertexArray: 'vao', createBuffer: 'buf', createTexture: 'tex',
+				createFramebuffer: 'fbo', createRenderbuffer: 'rbo',
+				createProgram: 'prog', createShader: 'shader', createQuery: 'query',
+				createSampler: 'sampler', createTransformFeedback: 'xfb',
+				fenceSync: 'sync',
+			};
+			var protos = [];
+			if (typeof WebGL2RenderingContext !== 'undefined') { protos.push(WebGL2RenderingContext.prototype); }
+			if (typeof WebGLRenderingContext !== 'undefined') { protos.push(WebGLRenderingContext.prototype); }
+			if (!protos.length) { return; }
+			protos.forEach(function (proto) {
+				Object.keys(NAMES).forEach(function (fn) {
+					var real = proto[fn];
+					if (typeof real !== 'function') { return; }
+					if (real.__p8Census) { gl.wrapped++; return; }
+					var tag = NAMES[fn];
+					function wrapped() {
+						gl.ids++;
+						gl.by[tag] = (gl.by[tag] || 0) + 1;
+						return real.apply(this, arguments);
+					}
+					wrapped.__p8Census = true;
+					proto[fn] = wrapped;
+					gl.wrapped++;
+				});
+			});
+			state.gl = gl;
+		} catch (e) { /* no WebGL, or a locked-down prototype — play on */ }
+	})();
+
+	// Sampled on the heartbeat's save throttle, not per creation. It keeps its
+	// OWN clock: the heartbeat's lastSaveMs starts at 0 so that the first beat
+	// saves immediately, and borrowing that would make the first window read as
+	// "milliseconds since 1970" — a rate of zero, with the first window's ids
+	// swallowed. The first call here just sets the mark and returns.
+	function sampleCensus(nowMs) {
+		if (!state.gl) { return; }
+		if (!sampleCensus.at) { sampleCensus.at = nowMs; sampleCensus.mark = gl.ids; return; }
+		var elapsedMs = nowMs - sampleCensus.at;
+		sampleCensus.at = nowMs;
+		if (elapsedMs <= 0) { return; }
+		gl.rate = Math.round((gl.ids - sampleCensus.mark) * 1000 / elapsedMs);
+		sampleCensus.mark = gl.ids;
+		if (gl.rate > gl.peak) { gl.peak = gl.rate; }
+		gl.pct = Math.round(gl.ids / GL_LIMIT * 1000) / 10;
+		// Two one-shot notices. The first is context; the second is an ERROR so
+		// the session counts as trouble and the NEXT boot shows the banner —
+		// a report we can read beats a tab that died with the evidence in it.
+		if (gl.warned < 1 && gl.ids > GL_WARN_AT) {
+			gl.warned = 1;
+			push(state.warns, 'GL BUDGET: ' + glN(gl.ids) + ' ids ('
+				+ gl.pct + '% of the ' + glN(GL_LIMIT) + ' cap), peak '
+				+ glN(gl.peak) + '/s', 30);
+		} else if (gl.warned < 2 && gl.ids > GL_DANGER_AT) {
+			gl.warned = 2;
+			push(state.errors, 'GL BUDGET DANGER: ' + glN(gl.ids) + ' ids ('
+				+ gl.pct + '% of the ' + glN(GL_LIMIT) + ' cap) — this tab will'
+				+ ' throw "Invalid array length" and freeze at 100%', MAX_LINES);
+		}
+	}
+	sampleCensus.mark = 0;
+	sampleCensus.at = 0;
+
+	// 1234 -> "1.2k", 4100000 -> "4.10M" — reports have to stay readable.
+	function glN(n) {
+		if (n < 1000) { return String(n); }
+		if (n < 1000000) { return (n / 1000).toFixed(1) + 'k'; }
+		return (n / 1000000).toFixed(2) + 'M';
+	}
+
+	// --- 2. uncaught JS -----------------------------------------------------
+	// The first live report (made_to_order, 2026-09-01) carried "Uncaught RangeError: Invalid
+	// array length @ index.js:1" and nothing else — a minified file's line 1
+	// says nothing. Keep the column and the top of the stack: the stack names
+	// the engine's JS function and the browser callback it ran under (a
+	// pointer handler vs the frame loop), which is the difference between a
+	// lost click and a run frozen mid-resolve.
+	window.addEventListener('error', function (ev) {
+		try {
+			var where = (ev.filename || '?') + ':' + (ev.lineno || 0) + ':' + (ev.colno || 0);
+			var line = 'window.onerror: ' + (ev.message || '?') + ' @ ' + where;
+			if (ev.error && ev.error.stack) {
+				line += '\n' + String(ev.error.stack).split('\n').slice(0, 6).join('\n');
+			}
+			push(state.errors, line, MAX_LINES);
+			save();
+		} catch (e) {}
+	});
+	window.addEventListener('unhandledrejection', function (ev) {
+		try {
+			var r = ev.reason;
+			push(state.errors, 'unhandledrejection: ' + String(r && r.stack ? r.stack : r), MAX_LINES);
+			save();
+		} catch (e) {}
+	});
+
+	// --- 3. the watchdog ----------------------------------------------------
+	// rAF needs no cooperation from the game: it beats as long as the main
+	// thread is alive, whatever GDScript is doing. A stall that RECOVERS is
+	// recorded (the tab was alive to notice); a stall that never recovers
+	// leaves clean=false + a stale lastBeat for the next boot to keep.
+	// Background tabs legitimately pause rAF, so stalls while hidden are
+	// ignored — only a stall in a VISIBLE tab counts.
+	var lastBeatMs = Date.now();
+	var lastSaveMs = 0;
+	function beat() {
+		var t = Date.now();
+		if (t - lastBeatMs > HANG_MS && document.visibilityState === 'visible' && !state.hang) {
+			state.hang = { at: now(), stalledMs: t - lastBeatMs };
+			push(state.errors, 'WATCHDOG: main thread stalled ' + (t - lastBeatMs) + 'ms (recovered)', MAX_LINES);
+			save();
+		}
+		lastBeatMs = t;
+		state.lastBeat = now();
+		if (t - lastSaveMs > SAVE_EVERY_MS) {
+			sampleCensus(t);
+			lastSaveMs = t;
+			save();
+		}
+		window.requestAnimationFrame(beat);
+	}
+	window.requestAnimationFrame(beat);
+
+	// A backgrounded tab pauses rAF legitimately; without this reset the first
+	// beat after coming back would read the whole hidden stretch as a stall.
+	// Hidden also counts as a clean exit: a phone discards a background tab
+	// with no pagehide, and the next visit called that a reef. Visible again
+	// means the session is live, so its exit is once more an open question.
+	document.addEventListener('visibilitychange', function () {
+		lastBeatMs = Date.now();
+		state.clean = document.visibilityState === 'hidden';
+		save();
+	});
+
+	window.addEventListener('pagehide', function () {
+		state.clean = true;
+		save();
+	});
+	// Coming back from the bfcache resurrects the page after its pagehide —
+	// the session is live again, so its exit is once more an open question.
+	window.addEventListener('pageshow', function (ev) {
+		if (ev.persisted) {
+			state.clean = false;
+			lastBeatMs = Date.now();
+			save();
+		}
+	});
+
+	// --- 3b. the audio sleeps with the tab (made_to_order, 2026-09-20) --------------------
+	// A hidden tab stops the engine's frame loop, so the GAME cannot mute
+	// itself on the way out — it is already asleep — while the Web Audio
+	// graph plays on: switch apps on a phone and the game's sounds followed you.
+	// The engine keeps its AudioContext private, so (like the GL census) the
+	// constructor is wrapped BEFORE the engine loads, just to keep a handle.
+	// Hidden -> suspend; visible -> resume. iOS can refuse a resume that is
+	// not inside a gesture, so the next touch tries again.
+	var audioCtxs = [];
+	var audioAsleep = false;
+	(function wrapAudio() {
+		try {
+			['AudioContext', 'webkitAudioContext'].forEach(function (name) {
+				var Real = window[name];
+				if (typeof Real !== 'function' || Real.__p8Audio) { return; }
+				function Wrapped(opts) {
+					var ctx = opts === undefined ? new Real() : new Real(opts);
+					audioCtxs.push(ctx);
+					return ctx;
+				}
+				Wrapped.prototype = Real.prototype;
+				Wrapped.__p8Audio = true;
+				window[name] = Wrapped;
+			});
+		} catch (e) { /* no Web Audio — nothing to put to sleep */ }
+	})();
+	function audioEach(fn) {
+		audioCtxs.forEach(function (ctx) {
+			try { var p = fn(ctx); if (p && p.catch) { p.catch(function () {}); } } catch (e) {}
+		});
+	}
+	document.addEventListener('visibilitychange', function () {
+		if (document.visibilityState === 'hidden') {
+			audioAsleep = true;
+			audioEach(function (ctx) { return ctx.state === 'running' ? ctx.suspend() : null; });
+		} else {
+			audioAsleep = false;
+			audioEach(function (ctx) { return ctx.state !== 'closed' ? ctx.resume() : null; });
+		}
+	});
+	window.addEventListener('pointerdown', function () {
+		if (audioAsleep) { return; }
+		audioEach(function (ctx) {
+			return (ctx.state === 'suspended' || ctx.state === 'interrupted') ? ctx.resume() : null;
+		});
+	}, true);
+	// Pinch-zoom on older iOS ignores touch-action; the gesture events don't.
+	['gesturestart', 'gesturechange'].forEach(function (name) {
+		document.addEventListener(name, function (ev) { ev.preventDefault(); }, { passive: false });
+	});
+
+	// --- 4. the bridge the game talks to (scripts/crash_watch.gd) -------------------
+	window.P8Crash = {
+		// Read-only counters for the local browser endurance harness.
+		metrics: function () {
+			return { ids: gl.ids, rate: gl.rate, peak: gl.peak, wrapped: gl.wrapped,
+				audio: audioCtxs.map(function (ctx) { return ctx.state; }) };
+		},
+		// one line of "where the run is" — screen changes, board numbers, buys
+		crumb: function (text) {
+			try {
+				// What this stretch of play COST in GL ids. Breadcrumbs already
+				// stamp every board, port and move, so the deltas attribute the
+				// burn to a screen without any new plumbing on the game side.
+				if (state.gl) {
+					text = String(text) + '  [gl +' + glN(gl.ids - glCrumbMark)
+						+ ' = ' + glN(gl.ids) + ']';
+					glCrumbMark = gl.ids;
+				}
+				push(state.crumbs, text, MAX_LINES);
+				save();
+			} catch (e) {}
+		},
+		// the kept report from a previous bad session ('' if none)
+		report: function () {
+			try { return localStorage.getItem(KEY_REPORT) || ''; } catch (e) { return ''; }
+		},
+		// the same report flattened for a human (itch comment / bug paste)
+		reportText: function () {
+			try {
+				var r = JSON.parse(localStorage.getItem(KEY_REPORT) || 'null');
+				if (!r) { return ''; }
+				var out = ['PPP crash report — session ' + r.booted
+					+ (r.clean ? ' (closed normally)' : ' (did NOT exit cleanly)')];
+				if (r.hang) { out.push('HANG: ' + r.hang.stalledMs + 'ms stall at ' + r.hang.at); }
+				out.push('page: ' + (r.page || '(older build)'), 'last heartbeat: ' + r.lastBeat);
+				out.push('', '--- errors ---');
+				out = out.concat(r.errors.length ? r.errors : ['(none recorded)']);
+				if (r.warns && r.warns.length) { out.push('', '--- warnings ---'); out = out.concat(r.warns); }
+				out.push('', '--- gl budget ---');
+				if (!r.gl || !r.gl.wrapped) {
+					out.push('census did not install — nothing was counted'
+						+ ' (no WebGL context prototype to wrap?)');
+				} else if (!r.gl.ids) {
+					out.push('census installed on ' + r.gl.wrapped + ' methods but'
+						+ ' counted 0 — the engine is not creating GL objects'
+						+ ' through the context prototype');
+				} else {
+					out.push('ids created: ' + glN(r.gl.ids) + ' of ' + glN(GL_LIMIT)
+						+ ' (' + r.gl.pct + '%)   peak ' + glN(r.gl.peak) + '/s');
+					var by = Object.keys(r.gl.by || {}).sort(function (a, b) {
+						return r.gl.by[b] - r.gl.by[a];
+					}).map(function (k) { return k + ' ' + glN(r.gl.by[k]); });
+					if (by.length) { out.push('by type: ' + by.join(', ')); }
+					// The fuse, stated plainly: at the worst rate this session
+					// actually sustained, how long a tab lasts from cold.
+					if (r.gl.peak > 0) {
+						out.push('fuse at that peak: ' + Math.round(GL_LIMIT / r.gl.peak / 60)
+							+ ' min from a fresh tab');
+					}
+				}
+				out.push('', '--- breadcrumbs (oldest first) ---');
+				out = out.concat(r.crumbs.length ? r.crumbs : ['(none)']);
+				return out.join('\n');
+			} catch (e) { return ''; }
+		},
+		clearReport: function () {
+			try { localStorage.removeItem(KEY_REPORT); } catch (e) {}
+		},
+		// COPY REPORT (made_to_order, 2026-09-01). The game's own DisplayServer.clipboard_set
+		// is a bare navigator.clipboard.writeText, and on itch the game runs in
+		// a CROSS-ORIGIN iframe where that API is refused outright (the
+		// clipboard-write permissions policy defaults to same-origin), on top
+		// of the click's user activation having possibly lapsed by the time
+		// the engine's frame loop handles the button. The engine's failure was
+		// silent to the game — and, logged through console.error, it would
+		// have seeded a FAKE report for the next boot. So the copy is done
+		// here, three ways deep:
+		//   1. execCommand('copy') on a hidden textarea — synchronous, rides
+		//      the click's activation, ignores the iframe policy, and SAYS
+		//      whether it worked;
+		//   2. writeText as a best-effort extra (with its rejection swallowed,
+		//      never logged) when 1 was refused;
+		//   3. an overlay showing the whole report pre-selected, with its own
+		//      COPY button (a real click on a real DOM button, the one context
+		//      every browser allows a copy from) and CLOSE. Worst case the
+		//      player selects the text by hand — it is on screen either way.
+		// Returns 'copied' | 'shown' | 'none' so the banner can tell the truth.
+		copyReport: function () {
+			var text = window.P8Crash.reportText();
+			if (!text) { return 'none'; }
+			if (execCopy(text)) { refocusCanvas(); return 'copied'; }
+			quietWriteText(text);
+			showOverlay(text);
+			return 'shown';
+		},
+		// A voyage code the page's own copy could not take (UI.share_code): shown in
+		// the same overlay, pre-selected, with a real COPY button. 'shown' | 'none'.
+		showCode: function (code, head) {
+			if (!code) { return 'none'; }
+			showOverlay(String(code), String(head || ''), 'COPY CODE', 'height:auto;min-height:0;font-size:20px;white-space:normal;');
+			return document.getElementById('p8-report') ? 'shown' : 'none';
+		},
+		showReport: function (text, head) {
+			if (!text) { return 'none'; }
+			showOverlay(String(text), String(head || ''), 'COPY REPORT');
+			return document.getElementById('p8-report') ? 'shown' : 'none';
+		},
+	};
+
+	function execCopy(text) {
+		var ok = false;
+		var ta = null;
+		try {
+			ta = document.createElement('textarea');
+			ta.value = text;
+			ta.setAttribute('aria-hidden', 'true');
+			ta.style.cssText = 'position:fixed;top:0;left:0;width:2em;height:2em;padding:0;border:0;'
+				+ 'outline:0;box-shadow:none;background:transparent;opacity:0;pointer-events:none;';
+			document.body.appendChild(ta);
+			selectAll(ta, text.length);
+			ok = document.execCommand('copy') === true;
+		} catch (e) { ok = false; }
+		if (ta && ta.parentNode) { ta.parentNode.removeChild(ta); }
+		return ok;
+	}
+	// iOS Safari refuses select() on a readOnly control and wants a Range;
+	// everyone else is happy with either, so do both.
+	function selectAll(ta, len) {
+		ta.contentEditable = 'true';
+		ta.readOnly = false;
+		ta.focus();
+		try {
+			var range = document.createRange();
+			range.selectNodeContents(ta);
+			var sel = window.getSelection();
+			sel.removeAllRanges();
+			sel.addRange(range);
+		} catch (e) {}
+		try { ta.setSelectionRange(0, len); } catch (e) {}
+		ta.readOnly = true;
+	}
+	function quietWriteText(text) {
+		try {
+			if (navigator.clipboard && navigator.clipboard.writeText) {
+				navigator.clipboard.writeText(text).catch(function () {});
+			}
+		} catch (e) {}
+	}
+	function refocusCanvas() {
+		try { var c = document.getElementById('canvas'); if (c) { c.focus(); } } catch (e) {}
+	}
+	function showOverlay(text, headText, copyLabel, boxCss) {
+		try {
+			var old = document.getElementById('p8-report');
+			if (old) { old.parentNode.removeChild(old); }
+			var wrap = document.createElement('div');
+			wrap.id = 'p8-report';
+			wrap.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:1000;'
+				+ 'background:rgba(0,0,0,0.82);display:flex;flex-direction:column;align-items:center;'
+				+ 'justify-content:center;padding:16px;box-sizing:border-box;color:#e0e0e0;'
+				+ "font-family:'Noto Sans','Droid Sans',Arial,sans-serif;font-size:14px;line-height:1.3;";
+			var head = document.createElement('div');
+			head.textContent = headText || 'Crash report. Copy it, then paste it in an itch comment or bug thread. Thank you!';
+			head.style.cssText = 'max-width:720px;width:100%;margin-bottom:8px;';
+			var ta = document.createElement('textarea');
+			ta.value = text;
+			ta.readOnly = true;
+			ta.spellcheck = false;
+			ta.style.cssText = 'max-width:720px;width:100%;height:55%;min-height:160px;box-sizing:border-box;'
+				+ 'background:#111;color:#ddd;border:1px solid #9b3943;border-radius:0.5rem;padding:8px;'
+				+ 'font:12px/1.35 Consolas,Menlo,monospace;white-space:pre;overflow:auto;resize:none;' + (boxCss || '');
+			if (boxCss) { ta.rows = 2; }
+			var row = document.createElement('div');
+			row.style.cssText = 'max-width:720px;width:100%;display:flex;gap:12px;margin-top:10px;';
+			function button(label) {
+				var b = document.createElement('button');
+				b.type = 'button';
+				b.textContent = label;
+				b.style.cssText = 'flex:1;padding:10px 12px;font:bold 14px Arial,sans-serif;color:#fff;'
+					+ 'background:#5b3943;border:1px solid #9b3943;border-radius:0.5rem;cursor:pointer;';
+				return b;
+			}
+			var copy = button(copyLabel || 'COPY REPORT');
+			var close = button('CLOSE');
+			copy.addEventListener('click', function () {
+				var ok = execCopy(text);
+				quietWriteText(text);
+				copy.textContent = ok ? 'COPIED!' : 'SELECT THE TEXT AND PRESS CTRL+C';
+				if (ok) { ta.focus(); }
+			});
+			close.addEventListener('click', function () {
+				if (wrap.parentNode) { wrap.parentNode.removeChild(wrap); }
+				refocusCanvas();
+			});
+			row.appendChild(copy);
+			row.appendChild(close);
+			wrap.appendChild(head);
+			wrap.appendChild(ta);
+			wrap.appendChild(row);
+			document.body.appendChild(wrap);
+			ta.focus();
+			try { ta.select(); } catch (e) {}
+		} catch (e) {}
+	}
+}());
+		</script>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+	</head>
+	<body>
+		<canvas id="canvas">
+			Your browser does not support the canvas tag.
+		</canvas>
+
+		<noscript>
+			Your browser does not support JavaScript.
+		</noscript>
+
+		<div id="status">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
+			<progress id="status-progress"></progress>
+			<div id="status-notice"></div>
+		</div>
+
+		<script src="index.js"></script>
+		<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":58173340,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const GODOT_THREADS_ENABLED = false;
+const engine = new Engine(GODOT_CONFIG);
+
+(function () {
+	const statusOverlay = document.getElementById('status');
+	const statusProgress = document.getElementById('status-progress');
+	const statusNotice = document.getElementById('status-notice');
+
+	let initializing = true;
+	let statusMode = '';
+
+	function setStatusMode(mode) {
+		if (statusMode === mode || !initializing) {
+			return;
+		}
+		if (mode === 'hidden') {
+			statusOverlay.remove();
+			initializing = false;
+			return;
+		}
+		statusOverlay.style.visibility = 'visible';
+		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
+		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
+		statusMode = mode;
+	}
+
+	function setStatusNotice(text) {
+		while (statusNotice.lastChild) {
+			statusNotice.removeChild(statusNotice.lastChild);
+		}
+		const lines = text.split('\n');
+		lines.forEach((line) => {
+			statusNotice.appendChild(document.createTextNode(line));
+			statusNotice.appendChild(document.createElement('br'));
+		});
+	}
+
+	function displayFailureNotice(err) {
+		console.error(err);
+		if (err instanceof Error) {
+			setStatusNotice(err.message);
+		} else if (typeof err === 'string') {
+			setStatusNotice(err);
+		} else {
+			setStatusNotice('An unknown error occurred.');
+		}
+		setStatusMode('notice');
+		initializing = false;
+	}
+
+	const missing = Engine.getMissingFeatures({
+		threads: GODOT_THREADS_ENABLED,
+	});
+
+	if (missing.length !== 0) {
+		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
+			let serviceWorkerRegistrationPromise;
+			try {
+				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
+			} catch (err) {
+				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
+			}
+			// There's a chance that installing the service worker would fix the issue
+			Promise.race([
+				serviceWorkerRegistrationPromise.then((registration) => {
+					if (registration != null) {
+						return Promise.reject(new Error('Service worker already exists.'));
+					}
+					return registration;
+				}).then(() => engine.installServiceWorker()),
+				// For some reason, `getRegistration()` can stall
+				new Promise((resolve) => {
+					setTimeout(() => resolve(), 2000);
+				}),
+			]).then(() => {
+				// Reload if there was no error.
+				window.location.reload();
+			}).catch((err) => {
+				console.error('Error while registering service worker:', err);
+			});
+		} else {
+			// Display the message as usual
+			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+			displayFailureNotice(missingMsg + missing.join('\n'));
+		}
+	} else {
+		setStatusMode('progress');
+		engine.startGame({
+			'onProgress': function (current, total) {
+				if (current > 0 && total > 0) {
+					statusProgress.value = current;
+					statusProgress.max = total;
+				} else {
+					statusProgress.removeAttribute('value');
+					statusProgress.removeAttribute('max');
+				}
+			},
+		}).then(() => {
+			setStatusMode('hidden');
+		}, displayFailureNotice);
+	}
+}());
+		</script>
+	</body>
+</html>
+

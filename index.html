@@ -7,9 +7,13 @@ html,body{margin:0;height:100%;background:#0d0605;overflow:hidden}
 #cover h1{font-weight:normal;font-size:46px;margin:0;letter-spacing:.04em}
 #cover p{margin:0;color:#d9a065;font-size:18px;max-width:34em;padding:0 20px}
 #bar{width:280px;height:6px;border-radius:3px;background:#3a1c13}#fill{height:100%;width:0;border-radius:3px;background:#f4ad4a}
+#arcade{position:fixed;inset:0;z-index:8;display:flex;flex-direction:column;background:#0d0605}
+#arcade div{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:5px 12px;background:#27120e;color:#d9a065;font:16px Georgia,serif}
+#arcade button{padding:4px 18px;background:#552a1b;color:#f7c26a;border:1px solid #af5d2e;font:16px Georgia,serif;cursor:pointer}#arcade button:hover,#arcade button:focus-visible{background:#7a3d25}
+#arcade iframe{flex:1;width:100%;border:0;background:#000}
 </style>
 <script>
-(()=>{const P={"Web.data":{"n":3,"packed":241205126,"size":265328232},"Web.wasm":{"n":1,"packed":9090827,"size":28160614}},real=window.fetch.bind(window);
+(()=>{const P={"Web.data":{"n":3,"packed":244163352,"size":268541963},"Web.wasm":{"n":1,"packed":9101095,"size":28184336}},real=window.fetch.bind(window);
 window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('?')[0].split('/').pop(),p=P[name];if(!p)return real(u,o);
  const base=url.split('?')[0],body=new ReadableStream({async start(c){try{for(let i=0;i<p.n;i++){const r=await real(base+'.gz'+i);if(!r.ok)throw new Error(r.status+' '+name);const d=r.body.getReader();for(;;){const{done,value}=await d.read();if(done)break;c.enqueue(value)}}c.close()}catch(e){c.error(e)}}});
  return new Response(body.pipeThrough(new DecompressionStream('gzip')),{status:200,headers:{'Content-Type':name.endsWith('.wasm')?'application/wasm':'application/octet-stream','Content-Length':String(p.size)}})}})();
@@ -21,6 +25,14 @@ window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('
 // A browser may refuse to catch the mouse (before a click, or just after Esc). That must not stop the game.
 const lock=Element.prototype.requestPointerLock;
 Element.prototype.requestPointerLock=function(...a){try{const p=lock.apply(this,a);return p&&p.catch?p.catch(()=>{}):p}catch(e){}};
+// The machines downstairs: each opens a game of its own from arcade/ over the bar.
+window.stacksArcade={games:["blackcat","broadside","catcam","felt","overdue","pirates"],has(k){return this.games.includes(k)},open(k,title){
+ if(document.getElementById('arcade'))return false;
+ const a=document.createElement('div'),bar=document.createElement('div'),name=document.createElement('span'),back=document.createElement('button'),f=document.createElement('iframe');
+ a.id='arcade';name.textContent=title;back.textContent='Back to the bar';bar.append(name,back);f.title=title;f.allow='autoplay; fullscreen; gamepad';f.src='arcade/'+k+'/index.html';
+ f.addEventListener('load',()=>f.contentWindow&&f.contentWindow.focus());
+ back.addEventListener('click',()=>{a.remove();document.getElementById('unity-canvas').focus();window.game.SendMessage('Arcade','Closed')});
+ a.append(bar,f);document.body.appendChild(a);return true}};
 const cover=document.getElementById('cover'),say=document.getElementById('say'),canvas=document.getElementById('unity-canvas');
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 const s=document.createElement('script');s.src='Build/Web.loader.js';
