@@ -13,7 +13,7 @@ html,body{margin:0;height:100%;background:#0d0605;overflow:hidden}
 #arcade iframe{flex:1;width:100%;border:0;background:#000}
 </style>
 <script>
-(()=>{const P={"Web.data":{"n":3,"packed":244163352,"size":268541963},"Web.wasm":{"n":1,"packed":9101095,"size":28184336}},real=window.fetch.bind(window);
+(()=>{const P={"Web.data":{"n":4,"packed":357223990,"size":392382482},"Web.wasm":{"n":1,"packed":9231854,"size":28580765}},real=window.fetch.bind(window);
 window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('?')[0].split('/').pop(),p=P[name];if(!p)return real(u,o);
  const base=url.split('?')[0],body=new ReadableStream({async start(c){try{for(let i=0;i<p.n;i++){const r=await real(base+'.gz'+i);if(!r.ok)throw new Error(r.status+' '+name);const d=r.body.getReader();for(;;){const{done,value}=await d.read();if(done)break;c.enqueue(value)}}c.close()}catch(e){c.error(e)}}});
  return new Response(body.pipeThrough(new DecompressionStream('gzip')),{status:200,headers:{'Content-Type':name.endsWith('.wasm')?'application/wasm':'application/octet-stream','Content-Length':String(p.size)}})}})();
@@ -26,13 +26,21 @@ window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('
 const lock=Element.prototype.requestPointerLock;
 Element.prototype.requestPointerLock=function(...a){try{const p=lock.apply(this,a);return p&&p.catch?p.catch(()=>{}):p}catch(e){}};
 // The machines downstairs: each opens a game of its own from arcade/ over the bar.
-window.stacksArcade={games:["blackcat","broadside","catcam","felt","overdue","pirates"],has(k){return this.games.includes(k)},open(k,title){
+window.stacksArcade={games:["blackcat","broadside","catcam","darcy","felt","overdue","pirates"],has(k){return this.games.includes(k)},open(k,title){
  if(document.getElementById('arcade'))return false;
  const a=document.createElement('div'),bar=document.createElement('div'),name=document.createElement('span'),back=document.createElement('button'),f=document.createElement('iframe');
- a.id='arcade';name.textContent=title;back.textContent='Back to the bar';bar.append(name,back);f.title=title;f.allow='autoplay; fullscreen; gamepad';f.src='arcade/'+k+'/index.html';
+ a.id='arcade';name.textContent=title;back.textContent='Back to the bar';bar.append(name,back);f.title=title;f.allow='autoplay; fullscreen; gamepad';f.src='arcade/'+k+'/index.html';f.dataset.key=k;
  f.addEventListener('load',()=>f.contentWindow&&f.contentWindow.focus());
- back.addEventListener('click',()=>{a.remove();document.getElementById('unity-canvas').focus();window.game.SendMessage('Arcade','Closed')});
+ const shut=()=>{removeEventListener('keyup',esc,true);a.remove();document.getElementById('unity-canvas').focus();window.game.SendMessage('Arcade','Closed')};
+ const esc=e=>{if(e.key==='Escape')shut()};if(k==='darcy')addEventListener('keyup',esc,true);   // the games in the machines use Esc themselves
+ this.shut=shut;back.addEventListener('click',shut);bar.addEventListener('click',e=>{if(e.target!==back)f.contentWindow.focus()});
  a.append(bar,f);document.body.appendChild(a);return true}};
+// Darcy's folder says when a sheet is solved. Only the frame that holds it is believed, and only words of the expected shape go on to the bar.
+addEventListener('message',e=>{const f=document.querySelector('#arcade iframe'),m=e.data;
+ if(!f||e.source!==f.contentWindow||f.dataset.key!=='darcy'||e.origin!==location.origin||!m)return;
+ if(m.stacks==='close')return stacksArcade.shut();
+ if(m.stacks!=='puzzle')return;
+ if(/^\d{4}-\d\d-\d\d$/.test(m.day)&&/^(crossword|sudoku|logic|kakuro)$/.test(m.kind))window.game.SendMessage('Arcade','Solved',m.day+' '+m.kind)});
 const cover=document.getElementById('cover'),say=document.getElementById('say'),canvas=document.getElementById('unity-canvas');
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 const s=document.createElement('script');s.src='Build/Web.loader.js';
