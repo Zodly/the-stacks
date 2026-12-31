@@ -13,7 +13,7 @@ html,body{margin:0;height:100%;background:#0d0605;overflow:hidden}
 #arcade iframe{flex:1;width:100%;border:0;background:#000}
 </style>
 <script>
-(()=>{const P={"Web.data":{"n":4,"packed":357223990,"size":392382482},"Web.wasm":{"n":1,"packed":9231854,"size":28580765}},real=window.fetch.bind(window);
+(()=>{const P={"Web.data":{"n":4,"packed":350470935,"size":385865470},"Web.wasm":{"n":1,"packed":9234369,"size":28587654}},real=window.fetch.bind(window);
 window.fetch=async(u,o)=>{const url=typeof u==='string'?u:u.url,name=url.split('?')[0].split('/').pop(),p=P[name];if(!p)return real(u,o);
  const base=url.split('?')[0],body=new ReadableStream({async start(c){try{for(let i=0;i<p.n;i++){const r=await real(base+'.gz'+i);if(!r.ok)throw new Error(r.status+' '+name);const d=r.body.getReader();for(;;){const{done,value}=await d.read();if(done)break;c.enqueue(value)}}c.close()}catch(e){c.error(e)}}});
  return new Response(body.pipeThrough(new DecompressionStream('gzip')),{status:200,headers:{'Content-Type':name.endsWith('.wasm')?'application/wasm':'application/octet-stream','Content-Length':String(p.size)}})}})();
