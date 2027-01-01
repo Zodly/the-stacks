@@ -151,5 +151,5 @@
   function hint(p, marks) {
     const s = blank(p); marks.forEach(([i, j, yes]) => yes ? settle(p, s, i, j) : rule(p, s, i, j)); return next(p, s);
   }
-  F.logic = { make, solve, hint, blank, next, take, name, cat, item, key, cap, themes };
+  F.logic = { make, solve, hint, blank, next, take, name, cat, item, key, cap, themes, fits };
 })(typeof window !== 'undefined' ? window : globalThis);

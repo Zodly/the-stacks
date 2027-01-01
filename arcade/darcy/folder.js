@@ -64,7 +64,7 @@
   // ---- a day's sheet
   function open(day) {
     if (stop) stop(); stop = null; if (S && S.p) steps[S.day] = { now: S.rec.sig + shot(), undo: S.undo, redo: S.redo };
-    const o = read(); let r = o.days[day]; const touched = r && (r.solved || [r.v, r.p, r.s].some(l => l.some(Boolean)));
+    const o = read(); let r = o.days[day]; const touched = r && (r.solved || r.note || [r.v, r.p, r.s].some(l => l.some(Boolean)));
     if (r && r.kind === 'crossword' && !list.some(q => q.id === r.id)) r = null;               // that crossword is gone from the file
     if (r && !touched && r.kind !== kindFor(day)) r = null;                                     // a stand-in nobody has written on
     if (r && !touched && !r.eased && r.kind !== 'crossword' && r.level !== level(o.level[r.kind])) r = null; // still blank, and she has chosen another level since
@@ -75,7 +75,7 @@
     const show = p => {
       stop = null; const sig = F.hash(JSON.stringify(p)), n = r.kind === 'logic' ? pairs(p).length : p.w * p.h;
       // The puzzle is not the one that was written on (a newer version of the page): a fresh sheet, never old numbers on a new grid.
-      if (r.sig !== sig || !r.v || r.v.length !== n || r.p.length !== n) { r.sig = sig; r.v = Array(n).fill(0); r.p = Array(n).fill(0); r.s = []; delete r.solved; delete r.rated; }
+      if (r.sig !== sig || !r.v || r.v.length !== n || r.p.length !== n) { r.sig = sig; r.v = Array(n).fill(0); r.p = Array(n).fill(0); r.s = []; delete r.solved; delete r.rated; delete r.note; delete r.o; }
       const newOne = fresh && r.kind === 'crossword';
       store(o => { if (newOne) o.met++; const limit = F.shift(today, -60); for (const k in o.days) if (k < limit) delete o.days[k]; if (r.kind === F.kindOf(day) || o.days[day]) o.days[day] = r; });
       S = { day, rec: r, p, K: kinds[r.kind], cur: 0, dir: 'a', wrong: new Set(), hint: null, undo: [], redo: [], at: [] };
@@ -118,7 +118,7 @@
   const eased = () => !S.rec.solved && !S.rec.eased && level(S.rec.level) > 0;
   function easier() {
     if (!S.p || !eased()) return; const { day, rec } = S;
-    if (!S.sure && [rec.v, rec.p, rec.s].some(l => l.some(Boolean))) { S.sure = true; S.hint = null; tools(); paint(); say(W.easierSure); return; }   // never throw away writing on one press
+    if (!S.sure && (rec.note || [rec.v, rec.p, rec.s].some(l => l.some(Boolean)))) { S.sure = true; S.hint = null; tools(); paint(); say(W.easierSure); return; }   // never throw away writing on one press
     store(o => { o.days[day] = { kind: rec.kind, level: level(rec.level) - 1, eased: true, v: [], p: [], s: [] }; }); open(day); board.focus();
   }
   $('#easier').addEventListener('click', easier);
@@ -266,21 +266,31 @@
   kinds.logic = {
     lay() {
       const p = S.p, C = p.cats.length, n = p.n, tops = [...Array(C - 1).keys()].map(k => k + 1), sides = [0, ...tops.slice(1).reverse()]; $('#title').append(el('span', 'sub', p.intro)); S.pairs = pairs(p); S.index = new Map(S.pairs.map(([a, b], i) => [a * 100 + b, i])); S.spot = new Map(); S.pos = [];
-      const s = Math.min(24.1 / ((C - 1) * n), 3), head = 6.4; board.className = 'logic'; board.setAttribute('role', 'grid'); board.style.cssText = `--s:${s}rem;grid-template:1.5rem ${head - .6}rem repeat(${(C - 1) * n},${s}rem)/1.5rem ${head - .6}rem repeat(${(C - 1) * n},${s}rem)`;
-      S.heads = {}; const put = (e, y, x, h = 1, w = 1) => { e.style.gridArea = `${y}/${x}/span ${h}/span ${w}`; board.append(e); return e; };
-      tops.forEach((c, k) => { put(el('b', 'cat', p.cats[c].name), 1, 3 + k * n, 1, n); for (let i = 0; i < n; i++) { const e = put(el('span', 'top' + (i ? '' : ' first')), 2, 3 + k * n + i); e.append(el('i', '', p.cats[c].labels[i])); (S.heads[c * n + i] = S.heads[c * n + i] || []).push(e); } });
-      sides.forEach((c, k) => { put(el('b', 'cat side'), 3 + k * n, 1, n, 1).append(el('i', '', p.cats[c].name)); for (let i = 0; i < n; i++) { const e = put(el('span', 'left' + (i ? '' : ' first'), p.cats[c].labels[i]), 3 + k * n + i, 2); (S.heads[c * n + i] = S.heads[c * n + i] || []).push(e); } });
-      sides.forEach((r, a) => tops.forEach((c, b) => { if (r && c >= r) return; for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const i = r * n + y, j = c * n + x, q = S.index.get(Math.min(i, j) * 100 + Math.max(i, j)), Y = a * n + y, X = b * n + x; put(square(q, 'free' + (x === n - 1 ? ' r' : '') + (y === n - 1 ? ' b' : '') + (x ? '' : ' l') + (y ? '' : ' t')), 3 + Y, 3 + X); S.pos[q] = [X, Y]; S.spot.set(X + ',' + Y, q); } }));
-      S.cur = S.spot.get('0,0'); const ol = el('ol', 'told'); S.lines = p.text.map((t, i) => { const li = el('li'), b = el('button'); b.type = 'button'; b.append(el('b', '', i + 1), el('span', '', t)); b.addEventListener('click', e => { change(r => { r.s = r.s || []; r.s[i] = r.s[i] ? 0 : 1; for (let k = 0; k < p.text.length; k++) r.s[k] = r.s[k] || 0; }); if (e.detail) board.focus(); }); li.append(b); ol.append(li); return b; }); $('#extra').append(ol);
-      // the staircase leaves a corner of the sheet free: room for how it works and for what is said
-      const free = el('div', 'corner'); free.style.gridArea = `${3 + (C - 2) * n}/${3 + n}/span ${n}/span ${(C - 2) * n}`; free.title = W.tips.logic; free.append(el('p', '', W.about.logic), $('#say')); board.append(free);
+      const s = Math.min(24.1 / ((C - 1) * n), 3), room = 6.4; board.className = 'logic'; board.setAttribute('role', 'grid'); board.style.cssText = `--s:${s}rem;grid-template:1.5rem ${room - .6}rem repeat(${(C - 1) * n},${s}rem)/1.5rem ${room - .6}rem repeat(${(C - 1) * n},${s}rem)`;
+      S.heads = {}; S.names = []; S.laid = []; S.sides = []; S.lit = -1; const put = (e, y, x, h = 1, w = 1) => { e.style.gridArea = `${y}/${x}/span ${h}/span ${w}`; board.append(e); return e; };
+      // Her own order of the names in a category: only where they are shown, never what they mean. The category that counts something (evenings, hours) stays in its order.
+      const old = Array.isArray(S.rec.o) ? S.rec.o : []; S.order = p.cats.map((c, k) => !c.steps && Array.isArray(old[k]) && old[k].length === n && [...old[k]].sort((a, b) => a - b).every((x, i) => x === i) ? old[k].slice() : [...Array(n).keys()]);
+      const head = (e, c, i, k, top) => { board.append(e); e.dataset.h = c * n + i; if (!p.cats[c].steps) { e.classList.add('can'); e.title = W.tips.move; } (S.heads[c * n + i] = S.heads[c * n + i] || []).push(e); S.laid.push(() => { const at = S.order[c].indexOf(i); e.style.gridArea = top ? `2/${3 + k * n + at}` : `${3 + k * n + at}/2`; e.classList.toggle('first', !at); }); };
+      tops.forEach((c, k) => { S.names.push([c, put(el('b', 'cat', p.cats[c].name), 1, 3 + k * n, 1, n)]); for (let i = 0; i < n; i++) { const e = el('span', 'top'); e.append(el('i', '', p.cats[c].labels[i])); head(e, c, i, k, true); } });
+      sides.forEach((c, k) => { const b = put(el('b', 'cat side'), 3 + k * n, 1, n, 1); b.append(el('i', '', p.cats[c].name)); S.names.push([c, b]); for (let i = 0; i < n; i++) head(el('span', 'left', p.cats[c].labels[i]), c, i, k, false); });
+      sides.forEach((r, a) => tops.forEach((c, b) => { if (r && c >= r) return; for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const i = r * n + y, j = c * n + x, q = S.index.get(Math.min(i, j) * 100 + Math.max(i, j)), e = square(q, 'free'); board.append(e); S.sides[q] = [j, i]; S.laid.push(() => { const u = S.order[c].indexOf(x), w = S.order[r].indexOf(y), Y = a * n + w, X = b * n + u; e.style.gridArea = `${3 + Y}/${3 + X}`; flag(e, { r: u === n - 1, b: w === n - 1, l: !u, t: !w }); S.pos[q] = [X, Y]; S.spot.set(X + ',' + Y, q); }); } })); S.laid.forEach(f => f());
+      S.cur = S.spot.get('0,0'); const ol = el('ol', 'told'); S.lines = p.text.map((t, i) => { const li = el('li'), b = el('button'); b.type = 'button'; b.append(el('b', '', i + 1), el('span', '', t)); b.addEventListener('click', e => { if (S.lit !== i) { S.lit = i; paint(); } else { S.lit = -1; paint(); change(r => { r.s = r.s || []; r.s[i] = r.s[i] ? 0 : 1; for (let k = 0; k < p.text.length; k++) r.s[k] = r.s[k] || 0; }); } if (e.detail) board.focus(); }); li.append(b); ol.append(li); return b; }); $('#extra').append(ol);
+      // the staircase leaves a corner of the sheet free: room for her notes, for how it works as long as there are none, and for what is said
+      const free = el('div', 'corner'); free.style.gridArea = `${3 + (C - 2) * n}/${3 + n}/span ${n}/span ${(C - 2) * n}`; const note = el('textarea'); note.id = 'note'; note.placeholder = W.noteHere; note.maxLength = 2000; note.spellcheck = false; note.setAttribute('aria-label', W.notes); note.title = W.about.logic + ' ' + W.tips.logic; note.value = S.rec.note = typeof S.rec.note === 'string' ? S.rec.note : ''; if (!S.rec.note) delete S.rec.note;
+      note.addEventListener('focus', () => { if (!S.sure) say(''); });
+      note.addEventListener('input', () => { if (note.value) S.rec.note = note.value; else delete S.rec.note; if (S.sure) { S.sure = false; say(''); tools(); } keep(); }); free.append($('#say'), note); board.append(free);
     },
+    // What a clue speaks of: the things named in it, and their categories; where it compares two by the evening or the hour, that category too.
+    named(i) { const p = S.p, k = p.clues[i]; if (!k) return [new Set(), new Set()]; const l = [k.a, k.b, k.x, k.y].filter(x => x !== undefined), c = new Set(l.map(x => F.logic.cat(p, x))); if (F.logic.fits[k.t]) c.add(p.order); return [new Set(l), c]; },
+    // Puts a name at another place in its category, in every block at once.
+    move(i, to) { const p = S.p, c = F.logic.cat(p, i), l = S.order[c], at = l.indexOf(i % p.n); if (p.cats[c].steps || to < 0 || to >= p.n || to === at) return false; l.splice(to, 0, l.splice(at, 1)[0]); S.rec.o = S.order; S.laid.forEach(f => f()); paint(); return true; },
     // A dot crosses out the rest of its row and column by itself, lightly.
     implied() { const p = S.p, r = new Set(), full = (i, c) => r.add(i * 100 + c); S.pairs.forEach(([a, b], q) => { if (S.rec.v[q] === 2) { full(a, F.logic.cat(p, b)); full(b, F.logic.cat(p, a)); } }); return q => { const [a, b] = S.pairs[q]; return r.has(a * 100 + F.logic.cat(p, b)) || r.has(b * 100 + F.logic.cat(p, a)); }; },
     paint() {
       const p = S.p, auto = kinds.logic.implied(), h = S.hint, [a, b] = S.pairs[S.cur], [X, Y] = S.pos[S.cur];
       S.at.forEach((e, q) => { const v = S.rec.v[q], x = v || (auto(q) ? 5 : 0), [i, j] = S.pairs[q], [u, w] = S.pos[q]; e.dataset.v = x; e.setAttribute('aria-label', p.cats[F.logic.cat(p, i)].labels[i % p.n] + ', ' + p.cats[F.logic.cat(p, j)].labels[j % p.n] + ': ' + [W.empty, W.cross, W.dot, W.cross + ' ' + W.pencilled, W.dot + ' ' + W.pencilled, W.cross][x]); flag(e, { cur: q === S.cur, near: u === X && w < Y || w === Y && u < X, wrong: S.wrong.has(q), aim: h && h.area.has(q) }); });
-      for (const i in S.heads) S.heads[i].forEach(e => flag(e, { on: +i === a || +i === b })); S.lines.forEach((e, i) => { flag(e, { struck: S.rec.s && S.rec.s[i], hint: h && h.clue === i }); e.setAttribute('aria-pressed', !!(S.rec.s && S.rec.s[i])); });
+      const [lit, cats] = kinds.logic.named(S.lit); S.names.forEach(([c, e]) => flag(e, { lit: cats.has(c) }));
+      for (const i in S.heads) S.heads[i].forEach(e => flag(e, { on: +i === a || +i === b, lit: lit.has(+i), held: S.drag && S.drag.i === +i })); S.lines.forEach((e, i) => { const off = !!(S.rec.s && S.rec.s[i]), on = S.lit === i; flag(e, { struck: off, lit: on, hint: h && h.clue === i }); e.setAttribute('aria-pressed', off); e.title = on ? off ? W.tips.unstrike : W.tips.strike : W.tips.light; });
     },
     good: q => { const [a, b] = S.pairs[q]; return S.p.solution.includes(a * 100 + b); },
     right: () => S.rec.v.every((v, q) => kinds.logic.good(q) ? v === 2 || S.pairs[q][0] >= S.p.n : v !== 2), full: () => S.rec.v.filter((v, q) => v === 2 && S.pairs[q][0] < S.p.n).length >= S.p.n * (S.p.cats.length - 1),
@@ -295,6 +305,7 @@
     click(q, right) { const v = S.rec.v[q], k = kinds.logic; S.cur = q; if (S.rec.solved) return paint(); if (right) return k.set(q, pencil ? 4 : 2); change(r => { r.v[q] = pencil ? { 0: 3, 3: 4 }[v] || 0 : { 0: 1, 1: 2, 3: 1, 4: 2 }[v] || 0; }); },
     key(e) {
       const go = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key], k = kinds.logic;
+      if (go && e.shiftKey) { const i = S.sides[S.cur][go[0] ? 0 : 1]; if (k.move(i, S.order[F.logic.cat(S.p, i)].indexOf(i % S.p.n) + go[0] + go[1])) keep(); return true; }
       if (go) { let [x, y] = S.pos[S.cur]; const q = S.spot.get(x + go[0] + ',' + (y + go[1])); if (q !== undefined) S.cur = q; paint(); return true; }
       if (/^x$/i.test(e.key)) { k.set(S.cur, pencil ? 3 : 1); return true; } if (/^o$/i.test(e.key)) { k.set(S.cur, pencil ? 4 : 2); return true; }
       if (e.key === ' ' || e.key === 'Enter') { k.click(S.cur); return true; } if (e.key === 'Backspace' || e.key === 'Delete') { change(r => { r.v[S.cur] = 0; }); return true; }
@@ -307,9 +318,20 @@
     if (S.p.kind === 'logic') { if (e.button === 0 || e.button === 2) kinds.logic.click(i, e.button === 2); return; }
     if (S.p.kind === 'crossword') { if (i === S.cur) turn(); else { S.cur = i; if (!S.words[S.dir][i]) S.dir = S.dir === 'a' ? 'd' : 'a'; } } else S.cur = i; paint();
   });
-  board.addEventListener('contextmenu', e => e.preventDefault());
+  // A name in the logic grid is taken by the hand and laid down elsewhere in its category.
+  board.addEventListener('pointerdown', e => {
+    const h = e.target.closest('.can'); if (!h || e.button || !S.p || S.p.kind !== 'logic') return; e.preventDefault(); board.focus();
+    S.drag = { i: +h.dataset.h, top: h.classList.contains('top'), box: h, was: JSON.stringify(S.order) }; board.setPointerCapture(e.pointerId); board.classList.add('moving'); paint();
+  });
+  board.addEventListener('pointermove', e => {
+    const g = S && S.drag; if (!g) return; const n = S.p.n, c = F.logic.cat(S.p, g.i), x = g.top ? e.clientX : e.clientY, side = r => g.top ? [r.left, r.right] : [r.top, r.bottom];
+    const l = S.order[c].map(i => side(S.heads[c * n + i].find(h => h.classList.contains('top') === g.top).getBoundingClientRect())); let to = l.findIndex(r => x < r[1]); if (to < 0) to = n - 1; kinds.logic.move(g.i, to);
+  });
+  const drop = () => { const g = S && S.drag; if (!g) return; S.drag = null; board.classList.remove('moving'); if (JSON.stringify(S.order) !== g.was) keep(); paint(); };
+  board.addEventListener('pointerup', drop); board.addEventListener('pointercancel', drop); board.addEventListener('lostpointercapture', drop);
+  board.addEventListener('contextmenu', e => { if (e.target.id !== 'note') e.preventDefault(); });
   document.addEventListener('keydown', e => {
-    if (!S || !S.p || e.altKey) return; const button = e.target.closest && e.target.closest('button');
+    if (!S || !S.p || e.altKey || e.target.id === 'note') return; const button = e.target.closest && e.target.closest('button');
     if (e.ctrlKey || e.metaKey) { const k = e.key.toLowerCase(); if (k === 'z' || k === 'y') { e.preventDefault(); k === 'y' || e.shiftKey ? back('redo', 'undo') : back('undo', 'redo'); } return; }
     if (button && (e.key === 'Enter' || e.key === ' ' || /^Arrow/.test(e.key))) return;
     if (e.key === '.' || e.code === 'NumpadDecimal' && e.key !== 'Delete') { if (!S.rec.solved) swap(); e.preventDefault(); return; }
